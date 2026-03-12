@@ -43,7 +43,7 @@ export function registerWorkoutTools(server: McpServer) {
       const input: CreateWorkoutInput = {
         title,
         sets: sets as WorkoutSetInput[],
-        createdSource: "mcp",
+        createdSource: "WorkoutBuilder",
       };
       const [workout, names] = await Promise.all([
         tonal.post<UserWorkout>("/v6/user-workouts", input),

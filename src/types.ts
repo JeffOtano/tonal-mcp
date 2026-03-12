@@ -139,6 +139,7 @@ export interface SetActivity {
   warmUp: boolean;
   beginTime: string;
   sideNumber: number;
+  weightPercentage?: number;
 }
 
 // Custom workout from GET /v6/user-workouts
@@ -196,4 +197,30 @@ export interface CreateWorkoutInput {
 // Response from POST /v6/user-workouts/estimate
 export interface WorkoutEstimate {
   duration: number;
+}
+
+// Strength score history from GET /v6/users/{userId}/strength-scores/history
+export interface StrengthScoreHistoryEntry {
+  id: string;
+  userId: string;
+  workoutActivityId: string;
+  upper: number;
+  lower: number;
+  core: number;
+  overall: number;
+  activityTime: string;
+}
+
+// Formatted workout summary from GET /v6/formatted/users/{userId}/workout-summaries/{summaryId}
+export interface FormattedWorkoutSummary {
+  movementSets: FormattedMovementSet[];
+  [key: string]: unknown;
+}
+
+export interface FormattedMovementSet {
+  movementId: string;
+  totalVolume: number;
+  totalOnMachineVolume: number;
+  totalWork: number;
+  sets: unknown[];
 }

@@ -104,6 +104,42 @@ export function registerExerciseTools(server: McpServer) {
       };
     }
   );
+
+  server.tool(
+    "get_movements_by_id",
+    "Look up one or more exercises by their movement UUID. Returns name, muscle groups, and details for each ID.",
+    {
+      movementIds: z
+        .array(z.string().uuid())
+        .min(1)
+        .max(50)
+        .describe("Array of movement UUIDs to look up"),
+    },
+    async ({ movementIds }) => {
+      const movements = await getMovements();
+      const byId = new Map(movements.map((m) => [m.id, m]));
+      const results = movementIds.map((id) => {
+        const m = byId.get(id);
+        if (!m) return { id, found: false };
+        return {
+          id: m.id,
+          name: m.name,
+          muscleGroups: m.muscleGroups,
+          onMachine: m.onMachine,
+          skillLevel: m.skillLevel,
+          found: true,
+        };
+      });
+      return {
+        content: [
+          {
+            type: "text" as const,
+            text: JSON.stringify(results, null, 2),
+          },
+        ],
+      };
+    }
+  );
 }
 
 /** Build a Map<movementId, name> for resolving UUIDs to human-readable names */

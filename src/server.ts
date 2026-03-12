@@ -2,6 +2,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { tonal } from "./api-client.js";
 import { cache, PROFILE_TTL } from "./cache.js";
+import { getUserId } from "./user-id.js";
 import { getMovements } from "./tools/exercises.js";
 import { registerUserTools } from "./tools/user.js";
 import { registerExerciseTools } from "./tools/exercises.js";
@@ -47,13 +48,13 @@ export function createServer(): McpServer {
 
   server.resource(
     "user-profile",
-    "tonal://user-profile/{userId}",
+    "tonal://user-profile",
     {
       description:
-        "Tonal user profile with strength scores snapshot",
+        "Tonal user profile with strength scores snapshot (uses authenticated user)",
     },
     async (uri) => {
-      const userId = uri.pathname.split("/").pop()!;
+      const userId = await getUserId();
       const cacheKey = `/v6/users/${userId}`;
       let user = cache.get<TonalUser>(cacheKey);
       if (!user) {
@@ -87,13 +88,13 @@ export function createServer(): McpServer {
 
   server.resource(
     "muscle-readiness",
-    "tonal://muscle-readiness/{userId}",
+    "tonal://muscle-readiness",
     {
       description:
-        "Current muscle recovery/readiness per muscle group (0-100 scale)",
+        "Current muscle recovery/readiness per muscle group (0-100 scale, uses authenticated user)",
     },
     async (uri) => {
-      const userId = uri.pathname.split("/").pop()!;
+      const userId = await getUserId();
       const readiness = await tonal.get<MuscleReadiness>(
         `/v6/users/${userId}/muscle-readiness/current`
       );
@@ -160,19 +161,18 @@ Guidelines:
     "weekly_plan",
     "Design a weekly Tonal training plan based on goals and recovery",
     {
-      userId: z.string().describe("Your Tonal user UUID"),
       daysPerWeek: z.string().describe("Training days per week (3-6)"),
       goals: z
         .string()
         .describe("Training goal: strength, endurance, or hybrid"),
     },
-    async ({ userId, daysPerWeek, goals }) => ({
+    async ({ daysPerWeek, goals }) => ({
       messages: [
         {
           role: "user" as const,
           content: {
             type: "text" as const,
-            text: `Design a ${daysPerWeek}-day weekly Tonal training plan for user ${userId}. Goal: ${goals}.
+            text: `Design a ${daysPerWeek}-day weekly Tonal training plan. Goal: ${goals}.
 
 Instructions:
 1. Use get_muscle_readiness to check current recovery status
@@ -199,12 +199,11 @@ Guidelines:
     "analyze_progress",
     "Analyze Tonal training progress and suggest improvements",
     {
-      userId: z.string().describe("Your Tonal user UUID"),
       timeframe: z
         .string()
         .describe("Analysis period: week, month, or quarter"),
     },
-    async ({ userId, timeframe }) => {
+    async ({ timeframe }) => {
       const limit =
         timeframe === "week" ? 7 : timeframe === "month" ? 30 : 90;
       return {
@@ -213,7 +212,7 @@ Guidelines:
             role: "user" as const,
             content: {
               type: "text" as const,
-              text: `Analyze my Tonal training progress for the past ${timeframe} (user: ${userId}).
+              text: `Analyze my Tonal training progress for the past ${timeframe}.
 
 Instructions:
 1. Use get_progress_metrics with limit=${limit} to get workout history overview

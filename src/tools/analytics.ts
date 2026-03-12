@@ -1,14 +1,21 @@
 import { z } from "zod";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { tonal } from "../api-client.js";
+import { resolveUserId } from "../user-id.js";
 import type { Activity, WorkoutActivityDetail } from "../types.js";
+
+const userIdParam = z
+  .string()
+  .uuid()
+  .optional()
+  .describe("Tonal user UUID (omit to use the authenticated user)");
 
 export function registerAnalyticsTools(server: McpServer) {
   server.tool(
     "list_workout_history",
     "List recent workout activities with summaries (title, duration, volume, target area)",
     {
-      userId: z.string().uuid().describe("Tonal user UUID"),
+      userId: userIdParam,
       limit: z
         .number()
         .int()
@@ -18,8 +25,9 @@ export function registerAnalyticsTools(server: McpServer) {
         .describe("Number of recent workouts to return (default 10, max 50)"),
     },
     async ({ userId, limit }) => {
+      const uid = await resolveUserId(userId);
       const activities = await tonal.get<Activity[]>(
-        `/v6/users/${userId}/activities?limit=${limit}`
+        `/v6/users/${uid}/activities?limit=${limit}`
       );
       const summaries = activities.map((a) => ({
         activityId: a.activityId,
@@ -47,12 +55,13 @@ export function registerAnalyticsTools(server: McpServer) {
     "get_workout_detail",
     "Get full detail for a specific workout activity — sets, reps, volume, duration breakdown",
     {
-      userId: z.string().uuid().describe("Tonal user UUID"),
+      userId: userIdParam,
       activityId: z.string().uuid().describe("Workout activity UUID"),
     },
     async ({ userId, activityId }) => {
+      const uid = await resolveUserId(userId);
       const detail = await tonal.get<WorkoutActivityDetail>(
-        `/v6/users/${userId}/workout-activities/${activityId}`
+        `/v6/users/${uid}/workout-activities/${activityId}`
       );
       return {
         content: [
@@ -92,12 +101,13 @@ export function registerAnalyticsTools(server: McpServer) {
     "get_workout_movements",
     "Get per-movement performance data for a specific workout — groups sets by exercise with volume and reps",
     {
-      userId: z.string().uuid().describe("Tonal user UUID"),
+      userId: userIdParam,
       activityId: z.string().uuid().describe("Workout activity UUID"),
     },
     async ({ userId, activityId }) => {
+      const uid = await resolveUserId(userId);
       const detail = await tonal.get<WorkoutActivityDetail>(
-        `/v6/users/${userId}/workout-activities/${activityId}`
+        `/v6/users/${uid}/workout-activities/${activityId}`
       );
 
       // Group sets by movementId
@@ -158,7 +168,7 @@ export function registerAnalyticsTools(server: McpServer) {
     "get_progress_metrics",
     "Get aggregated workout metrics — volume, frequency, total workouts over time",
     {
-      userId: z.string().uuid().describe("Tonal user UUID"),
+      userId: userIdParam,
       limit: z
         .number()
         .int()
@@ -168,8 +178,9 @@ export function registerAnalyticsTools(server: McpServer) {
         .describe("Number of recent activities to analyze"),
     },
     async ({ userId, limit }) => {
+      const uid = await resolveUserId(userId);
       const activities = await tonal.get<Activity[]>(
-        `/v6/users/${userId}/activities?limit=${limit}`
+        `/v6/users/${uid}/activities?limit=${limit}`
       );
 
       const totalWorkouts = activities.length;

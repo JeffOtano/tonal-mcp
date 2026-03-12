@@ -106,5 +106,11 @@ export function registerExerciseTools(server: McpServer) {
   );
 }
 
-// Exported for use by resources and prompts
-export { getMovements };
+/** Build a Map<movementId, name> for resolving UUIDs to human-readable names */
+async function getMovementNames(): Promise<Map<string, string>> {
+  const movements = await getMovements();
+  return new Map(movements.map((m) => [m.id, m.name]));
+}
+
+// Exported for use by resources, prompts, and other tools
+export { getMovements, getMovementNames };

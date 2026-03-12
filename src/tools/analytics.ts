@@ -2,6 +2,7 @@ import { z } from "zod";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { tonal } from "../api-client.js";
 import { resolveUserId } from "../user-id.js";
+import { getMovementNames } from "./exercises.js";
 import type { Activity, WorkoutActivityDetail } from "../types.js";
 
 const userIdParam = z
@@ -60,9 +61,12 @@ export function registerAnalyticsTools(server: McpServer) {
     },
     async ({ userId, activityId }) => {
       const uid = await resolveUserId(userId);
-      const detail = await tonal.get<WorkoutActivityDetail>(
-        `/v6/users/${uid}/workout-activities/${activityId}`
-      );
+      const [detail, names] = await Promise.all([
+        tonal.get<WorkoutActivityDetail>(
+          `/v6/users/${uid}/workout-activities/${activityId}`
+        ),
+        getMovementNames(),
+      ]);
       return {
         content: [
           {
@@ -82,6 +86,7 @@ export function registerAnalyticsTools(server: McpServer) {
                 percentCompleted: detail.percentCompleted,
                 sets: detail.workoutSetActivity?.map((s) => ({
                   movementId: s.movementId,
+                  exerciseName: names.get(s.movementId) ?? "Unknown",
                   reps: s.prescribedReps,
                   block: s.blockNumber,
                   spotter: s.spotter,
@@ -106,9 +111,12 @@ export function registerAnalyticsTools(server: McpServer) {
     },
     async ({ userId, activityId }) => {
       const uid = await resolveUserId(userId);
-      const detail = await tonal.get<WorkoutActivityDetail>(
-        `/v6/users/${uid}/workout-activities/${activityId}`
-      );
+      const [detail, names] = await Promise.all([
+        tonal.get<WorkoutActivityDetail>(
+          `/v6/users/${uid}/workout-activities/${activityId}`
+        ),
+        getMovementNames(),
+      ]);
 
       // Group sets by movementId
       const byMovement = new Map<
@@ -129,6 +137,7 @@ export function registerAnalyticsTools(server: McpServer) {
 
       const movements = Array.from(byMovement.values()).map((m) => ({
         movementId: m.movementId,
+        exerciseName: names.get(m.movementId) ?? "Unknown",
         totalSets: m.sets.length,
         totalReps: m.sets.reduce((sum, s) => sum + (s.prescribedReps ?? 0), 0),
         blocks: [...new Set(m.sets.map((s) => s.blockNumber))],

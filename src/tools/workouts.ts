@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { tonal } from "../api-client.js";
+import { getMovementNames } from "./exercises.js";
 import type {
   UserWorkout,
   CreateWorkoutInput,
@@ -44,7 +45,10 @@ export function registerWorkoutTools(server: McpServer) {
         sets: sets as WorkoutSetInput[],
         createdSource: "mcp",
       };
-      const workout = await tonal.post<UserWorkout>("/v6/user-workouts", input);
+      const [workout, names] = await Promise.all([
+        tonal.post<UserWorkout>("/v6/user-workouts", input),
+        getMovementNames(),
+      ]);
       return {
         content: [
           {
@@ -54,7 +58,7 @@ export function registerWorkoutTools(server: McpServer) {
                 id: workout.id,
                 title: workout.title,
                 duration: workout.duration,
-                movementIds: workout.movementIds,
+                exercises: workout.movementIds?.map((id) => names.get(id) ?? id) ?? [],
                 bodyRegions: workout.bodyRegions,
                 message: `Workout "${workout.title}" created successfully! Duration: ${Math.round(workout.duration / 60)} minutes.`,
               },
@@ -101,14 +105,18 @@ export function registerWorkoutTools(server: McpServer) {
     "List user's custom/saved workouts",
     {},
     async () => {
-      const workouts = await tonal.get<UserWorkout[]>("/v6/user-workouts");
+      const [workouts, names] = await Promise.all([
+        tonal.get<UserWorkout[]>("/v6/user-workouts"),
+        getMovementNames(),
+      ]);
       const summaries = workouts.map((w) => ({
         id: w.id,
         title: w.title,
         duration: w.duration,
+        durationMinutes: Math.round(w.duration / 60),
         targetArea: w.targetArea,
         bodyRegions: w.bodyRegions,
-        movementCount: w.movementIds?.length ?? 0,
+        exercises: w.movementIds?.map((id) => names.get(id) ?? id) ?? [],
         createdAt: w.createdAt,
       }));
       return {

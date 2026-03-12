@@ -1,8 +1,10 @@
 const AUTH0_DOMAIN = "https://tonal.auth0.com";
 const CLIENT_ID = "ERCyexW-xoVG_Yy3RDe-eV4xsOnRHP6L";
+const REALM = "Username-Password-Authentication";
 
-interface TokenResponse {
+interface Auth0TokenResponse {
   access_token: string;
+  id_token?: string;
   token_type: string;
   expires_in: number;
   refresh_token?: string;
@@ -20,7 +22,7 @@ function getCredentials(): { email: string; password: string } | null {
   return null;
 }
 
-function getStaticToken(): TokenResponse | null {
+function getStaticToken(): string | null {
   const staticToken = process.env.TONAL_API_TOKEN;
   if (!staticToken) return null;
   try {
@@ -34,62 +36,20 @@ function getStaticToken(): TokenResponse | null {
       console.warn("[auth] Static TONAL_API_TOKEN is expired");
       return null;
     }
-    return {
-      access_token: staticToken,
-      token_type: "Bearer",
-      expires_in: expiresIn,
-    };
+    // Cache with correct expiry
+    cachedToken = staticToken;
+    tokenExpiresAt = Date.now() + expiresIn * 1000;
+    return staticToken;
   } catch {
-    return { access_token: staticToken, token_type: "Bearer", expires_in: 36000 };
+    cachedToken = staticToken;
+    tokenExpiresAt = Date.now() + 36000 * 1000;
+    return staticToken;
   }
 }
 
-async function requestToken(): Promise<TokenResponse> {
-  const credentials = getCredentials();
-
-  if (!credentials) {
-    const staticResult = getStaticToken();
-    if (staticResult) return staticResult;
-    throw new Error(
-      "No Tonal credentials configured. Set TONAL_EMAIL + TONAL_PASSWORD, or TONAL_API_TOKEN."
-    );
-  }
-
-  // Try refresh token first
-  if (refreshToken) {
-    try {
-      return await auth0TokenRequest({
-        grant_type: "refresh_token",
-        client_id: CLIENT_ID,
-        refresh_token: refreshToken,
-      });
-    } catch {
-      refreshToken = null;
-    }
-  }
-
-  // Try Resource Owner Password Grant
-  try {
-    return await auth0TokenRequest({
-      grant_type: "password",
-      client_id: CLIENT_ID,
-      username: credentials.email,
-      password: credentials.password,
-      audience: "https://api.tonal.com",
-      scope: "openid profile email offline_access",
-    });
-  } catch (err) {
-    // ROPG may be disabled on Tonal's Auth0 tenant — fall back to static token
-    console.warn(
-      `[auth] ROPG failed (${err instanceof Error ? err.message : err}), trying TONAL_API_TOKEN fallback`
-    );
-    const staticResult = getStaticToken();
-    if (staticResult) return staticResult;
-    throw err;
-  }
-}
-
-async function auth0TokenRequest(body: Record<string, string>): Promise<TokenResponse> {
+async function auth0TokenRequest(
+  body: Record<string, string>
+): Promise<Auth0TokenResponse> {
   const res = await fetch(`${AUTH0_DOMAIN}/oauth/token`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -101,26 +61,92 @@ async function auth0TokenRequest(body: Record<string, string>): Promise<TokenRes
     throw new Error(`Auth0 token request failed (${res.status}): ${text}`);
   }
 
-  return (await res.json()) as TokenResponse;
+  return (await res.json()) as Auth0TokenResponse;
+}
+
+async function requestToken(): Promise<string> {
+  const credentials = getCredentials();
+
+  if (!credentials) {
+    const token = getStaticToken();
+    if (token) return token;
+    throw new Error(
+      "No Tonal credentials configured. Set TONAL_EMAIL + TONAL_PASSWORD, or TONAL_API_TOKEN."
+    );
+  }
+
+  // Try refresh token first
+  if (refreshToken) {
+    try {
+      const resp = await auth0TokenRequest({
+        grant_type: "refresh_token",
+        client_id: CLIENT_ID,
+        refresh_token: refreshToken,
+      });
+      // Tonal API uses the id_token (JWT) as bearer, not the opaque access_token
+      const token = resp.id_token ?? resp.access_token;
+      if (resp.refresh_token) refreshToken = resp.refresh_token;
+      return token;
+    } catch {
+      refreshToken = null;
+    }
+  }
+
+  // Auth0 password-realm grant — works on Tonal's tenant (standard ROPG does not)
+  try {
+    const resp = await auth0TokenRequest({
+      grant_type: "http://auth0.com/oauth/grant-type/password-realm",
+      client_id: CLIENT_ID,
+      username: credentials.email,
+      password: credentials.password,
+      realm: REALM,
+      scope: "openid profile email offline_access",
+    });
+
+    // Tonal API expects the id_token (RS256 JWT), not the access_token (JWE)
+    const token = resp.id_token ?? resp.access_token;
+    if (resp.refresh_token) refreshToken = resp.refresh_token;
+    console.log(
+      `[auth] Obtained token via password-realm (expires in ${resp.expires_in}s)`
+    );
+    return token;
+  } catch (err) {
+    console.warn(
+      `[auth] password-realm failed (${err instanceof Error ? err.message : err}), trying static token fallback`
+    );
+    const token = getStaticToken();
+    if (token) return token;
+    throw err;
+  }
 }
 
 /**
- * Returns a valid access token, refreshing if needed.
- * Refreshes when token is within 5 minutes of expiry.
+ * Returns a valid bearer token for the Tonal API, auto-refreshing as needed.
+ * Uses Auth0 password-realm grant with TONAL_EMAIL/TONAL_PASSWORD,
+ * falling back to TONAL_API_TOKEN if credentials aren't set.
  */
 export async function getAccessToken(): Promise<string> {
-  const bufferMs = 5 * 60 * 1000; // 5 minutes
+  const bufferMs = 5 * 60 * 1000; // refresh 5 minutes before expiry
 
   if (cachedToken && Date.now() < tokenExpiresAt - bufferMs) {
     return cachedToken;
   }
 
-  const tokenResponse = await requestToken();
-  cachedToken = tokenResponse.access_token;
-  tokenExpiresAt = Date.now() + tokenResponse.expires_in * 1000;
+  const token = await requestToken();
+  cachedToken = token;
 
-  if (tokenResponse.refresh_token) {
-    refreshToken = tokenResponse.refresh_token;
+  // Parse JWT expiry if possible, otherwise use default
+  try {
+    const payload = JSON.parse(
+      Buffer.from(token.split(".")[1], "base64url").toString()
+    );
+    if (payload.exp) {
+      tokenExpiresAt = payload.exp * 1000;
+    } else {
+      tokenExpiresAt = Date.now() + 86400 * 1000; // 24h default
+    }
+  } catch {
+    tokenExpiresAt = Date.now() + 86400 * 1000;
   }
 
   return cachedToken;

@@ -9,46 +9,176 @@ import type {
   WorkoutSetInput,
 } from "../types.js";
 
-const setInputSchema = z.object({
-  movementId: z.string().uuid().describe("Movement/exercise UUID from list_movements"),
-  blockStart: z.boolean().optional().describe("Whether this set starts a new block"),
-  prescribedReps: z.number().int().optional().describe("Target reps for this set"),
-  prescribedDuration: z.number().int().optional().describe("Duration in seconds (for timed exercises)"),
-  repetition: z.number().int().optional().describe("Which repetition of this movement in the block (1-indexed)"),
-  repetitionTotal: z.number().int().optional().describe("Total repetitions of this movement in the block"),
-  blockNumber: z.number().int().describe("Block number (groups exercises done together)"),
-  burnout: z.boolean().optional().describe("Enable burnout mode"),
-  spotter: z.boolean().optional().describe("Enable digital spotter"),
-  eccentric: z.boolean().optional().describe("Enable eccentric mode (slow negatives)"),
-  chains: z.boolean().optional().describe("Enable chains mode"),
-  flex: z.boolean().optional().describe("Enable smart flex"),
-  warmUp: z.boolean().optional().describe("Mark as warm-up set"),
-  dropSet: z.boolean().optional().describe("Enable drop set"),
-  weightPercentage: z.number().int().optional().describe("Weight percentage (0-100)"),
-  setGroup: z.number().int().optional(),
-  round: z.number().int().optional(),
-  description: z.string().optional(),
-  prescribedResistanceLevel: z.number().int().optional(),
+// High-level exercise input — Claude specifies what matters, we compute the rest
+const exerciseSchema = z.object({
+  movementId: z
+    .string()
+    .uuid()
+    .describe("Movement/exercise UUID from search_movements"),
+  sets: z
+    .number()
+    .int()
+    .min(1)
+    .max(10)
+    .default(3)
+    .describe("Number of sets (default 3)"),
+  reps: z
+    .number()
+    .int()
+    .optional()
+    .describe("Reps per set (for rep-based exercises). Omit for timed exercises."),
+  duration: z
+    .number()
+    .int()
+    .optional()
+    .describe("Duration per set in seconds (for timed exercises like planks). Omit for rep-based."),
+  spotter: z
+    .boolean()
+    .default(false)
+    .describe("Enable digital spotter (helps with last reps)"),
+  eccentric: z
+    .boolean()
+    .default(false)
+    .describe("Enable eccentric mode (slow negatives)"),
+  warmUp: z
+    .boolean()
+    .default(false)
+    .describe("Mark as warm-up exercise"),
 });
+
+const blockSchema = z.object({
+  exercises: z
+    .array(exerciseSchema)
+    .min(1)
+    .max(6)
+    .describe(
+      "Exercises in this block. Multiple exercises = superset (performed back-to-back). Most blocks have 1-2 exercises."
+    ),
+});
+
+/**
+ * Convert high-level blocks → flat Tonal set array.
+ *
+ * Block model:
+ * - Each block has 1+ exercises (multiple = superset)
+ * - Each exercise has N sets
+ * - Sets rotate: round 1 does set 1 of each exercise, round 2 does set 2, etc.
+ * - blockStart=true only on the very first set of a block
+ * - setGroup identifies which exercise in the block (1-indexed)
+ * - round identifies which round (1-indexed)
+ * - repetition/repetitionTotal track per-exercise set count
+ */
+function buildSetArray(
+  blocks: Array<{
+    exercises: Array<{
+      movementId: string;
+      sets: number;
+      reps?: number;
+      duration?: number;
+      spotter: boolean;
+      eccentric: boolean;
+      warmUp: boolean;
+    }>;
+  }>
+): WorkoutSetInput[] {
+  const sets: WorkoutSetInput[] = [];
+
+  for (let blockIdx = 0; blockIdx < blocks.length; blockIdx++) {
+    const block = blocks[blockIdx];
+    const blockNumber = blockIdx + 1;
+    const maxRounds = Math.max(...block.exercises.map((e) => e.sets));
+    let isFirstInBlock = true;
+
+    for (let round = 1; round <= maxRounds; round++) {
+      for (
+        let exIdx = 0;
+        exIdx < block.exercises.length;
+        exIdx++
+      ) {
+        const ex = block.exercises[exIdx];
+        // Skip if this exercise has fewer sets than the current round
+        if (round > ex.sets) continue;
+
+        const set: WorkoutSetInput = {
+          blockStart: isFirstInBlock,
+          movementId: ex.movementId,
+          blockNumber,
+          setGroup: exIdx + 1,
+          round,
+          repetition: round,
+          repetitionTotal: ex.sets,
+          burnout: false,
+          spotter: ex.spotter,
+          eccentric: ex.eccentric,
+          chains: false,
+          flex: false,
+          warmUp: ex.warmUp,
+          dropSet: false,
+          weightPercentage: 100,
+          description: "",
+        };
+
+        if (ex.duration) {
+          set.prescribedDuration = ex.duration;
+          set.prescribedResistanceLevel = 5;
+        } else {
+          set.prescribedReps = ex.reps ?? 10;
+        }
+
+        sets.push(set);
+        isFirstInBlock = false;
+      }
+    }
+  }
+
+  return sets;
+}
 
 export function registerWorkoutTools(server: McpServer) {
   server.tool(
     "create_custom_workout",
-    "Create a custom workout on Tonal. Returns the created workout with its ID.",
+    `Create a custom workout on Tonal. Specify exercises grouped into blocks.
+Each block contains 1+ exercises. Multiple exercises in a block = superset (done back-to-back).
+The server auto-computes all Tonal-specific fields (blockStart, rounds, setGroups, etc).
+
+Example: 3-block workout
+- Block 1: Bench Press 4x10 superset with Chest Fly 3x12
+- Block 2: Overhead Press 3x8 (solo)
+- Block 3: Tricep Pushdown 3x15 superset with Lateral Raise 3x12`,
     {
       title: z.string().describe("Workout title"),
-      sets: z.array(setInputSchema).min(1).describe("Array of exercise sets"),
+      blocks: z
+        .array(blockSchema)
+        .min(1)
+        .max(10)
+        .describe("Array of exercise blocks (each block = 1+ exercises)"),
     },
-    async ({ title, sets }) => {
+    async ({ title, blocks }) => {
+      const sets = buildSetArray(blocks);
       const input: CreateWorkoutInput = {
         title,
-        sets: sets as WorkoutSetInput[],
+        sets,
         createdSource: "WorkoutBuilder",
       };
       const [workout, names] = await Promise.all([
         tonal.post<UserWorkout>("/v6/user-workouts", input),
         getMovementNames(),
       ]);
+
+      // Summarize what was created
+      const blockSummaries = blocks.map((b, i) => ({
+        block: i + 1,
+        exercises: b.exercises.map((e) => ({
+          name: names.get(e.movementId) ?? e.movementId,
+          sets: e.sets,
+          reps: e.reps ?? null,
+          duration: e.duration ?? null,
+          spotter: e.spotter,
+          eccentric: e.eccentric,
+        })),
+        isSuperset: b.exercises.length > 1,
+      }));
+
       return {
         content: [
           {
@@ -57,10 +187,11 @@ export function registerWorkoutTools(server: McpServer) {
               {
                 id: workout.id,
                 title: workout.title,
-                duration: workout.duration,
-                exercises: workout.movementIds?.map((id) => names.get(id) ?? id) ?? [],
+                durationMinutes: Math.round(workout.duration / 60),
+                totalSets: sets.length,
+                blocks: blockSummaries,
                 bodyRegions: workout.bodyRegions,
-                message: `Workout "${workout.title}" created successfully! Duration: ${Math.round(workout.duration / 60)} minutes.`,
+                message: `Workout "${workout.title}" created! ${Math.round(workout.duration / 60)} min, ${sets.length} total sets across ${blocks.length} blocks.`,
               },
               null,
               2
@@ -73,11 +204,16 @@ export function registerWorkoutTools(server: McpServer) {
 
   server.tool(
     "estimate_workout",
-    "Estimate the duration of a workout before creating it",
+    `Estimate duration of a workout before creating it. Uses the same block format as create_custom_workout.`,
     {
-      sets: z.array(setInputSchema).min(1).describe("Array of exercise sets to estimate"),
+      blocks: z
+        .array(blockSchema)
+        .min(1)
+        .max(10)
+        .describe("Array of exercise blocks to estimate"),
     },
-    async ({ sets }) => {
+    async ({ blocks }) => {
+      const sets = buildSetArray(blocks);
       const estimate = await tonal.post<WorkoutEstimate>(
         "/v6/user-workouts/estimate",
         sets
@@ -90,6 +226,8 @@ export function registerWorkoutTools(server: McpServer) {
               {
                 durationSeconds: estimate.duration,
                 durationMinutes: Math.round(estimate.duration / 60),
+                totalSets: sets.length,
+                blocks: blocks.length,
               },
               null,
               2

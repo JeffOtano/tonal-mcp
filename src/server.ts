@@ -137,20 +137,20 @@ export function createServer(): McpServer {
             text: `Build me a ${durationMinutes}-minute Tonal workout targeting: ${muscleGroups}. Difficulty: ${difficulty}.
 
 Instructions:
-1. Use the search_movements tool to find exercises for each target muscle group
+1. Use search_movements to find exercises for each target muscle group
 2. Select 4-8 exercises that create a balanced workout
-3. Use estimate_workout to check the duration matches the target
-4. Adjust sets/exercises if the estimate is too short or long
-5. Use create_custom_workout to create the final workout
-6. Explain your exercise selection and programming choices
+3. Group them into blocks — each block has 1-2 exercises (2 = superset)
+4. Use estimate_workout with the blocks to check duration
+5. Adjust sets/reps/blocks if the estimate doesn't match the target
+6. Use create_custom_workout with the final blocks to create it
 
-Guidelines:
-- Balance push/pull movements when applicable
-- Start with compound movements, end with isolation
-- Use 2-4 sets per exercise (repetition/repetitionTotal fields)
-- Block exercises that work together (same blockNumber for supersets)
-- Consider spotter mode for heavy compound lifts
-- Beginners: fewer exercises, more rest; Advanced: supersets, burnout finishers`,
+Block structure tips:
+- Each block = 1-2 exercises. Single exercise = straight sets. Two = superset.
+- Start with compound movements in early blocks, isolation in later blocks
+- 2-4 sets per exercise, 8-12 reps for hypertrophy, 4-6 for strength
+- Enable spotter on heavy compound lifts (bench press, squats)
+- Beginners: 3-4 blocks, 3 sets each, no supersets
+- Advanced: 4-6 blocks, supersets, consider eccentric mode on key lifts`,
           },
         },
       ],

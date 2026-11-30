@@ -23,7 +23,7 @@ You need Node.js 20 or later.
 npx -y github:JeffOtano/tonal-mcp login
 ```
 
-The first run downloads and builds the server from this repository, which takes a minute; after that it starts quickly.
+The first run downloads and builds the server from this repository, which takes around 15 seconds; after that it starts in a second or two.
 
 This exchanges your email and password for Tonal session tokens and saves only the tokens, in `~/.config/tonal-mcp/session.json`, readable only by you. Your password is not stored. The server refreshes the tokens on its own; run `login` again only if Tonal ends the session.
 

@@ -1,289 +1,318 @@
+import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
-import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { tonal } from "../api-client.js";
-import { getMovementNames } from "./exercises.js";
-import type {
-  UserWorkout,
-  CreateWorkoutInput,
-  WorkoutEstimate,
-  WorkoutSetInput,
-} from "../types.js";
+import { isTransient } from "../tonal/client.js";
+import { fetchPage } from "../tonal/history.js";
+import { searchMovements } from "../tonal/movements.js";
+import type { Movement, UserWorkout, WorkoutEstimate, WorkoutSetInput } from "../tonal/types.js";
+import {
+  buildWorkoutSets,
+  computePushDivergence,
+  resolveBlocks,
+  type BlockInput,
+  type ResolvedBlock,
+} from "../tonal/workoutBuilder.js";
+import { describeMovement, describeStoredBlocks } from "./describe.js";
+import { handle, minutes, READ_ONLY, tonalId, type ToolContext } from "./shared.js";
 
-// High-level exercise input — Claude specifies what matters, we compute the rest
-const exerciseSchema = z.object({
-  movementId: z
-    .string()
-    .uuid()
-    .describe("Movement/exercise UUID from search_movements"),
-  sets: z
-    .number()
-    .int()
-    .min(1)
-    .max(10)
-    .default(3)
-    .describe("Number of sets (default 3)"),
-  reps: z
-    .number()
-    .int()
-    .optional()
-    .describe("Reps per set (for rep-based exercises). Omit for timed exercises."),
-  duration: z
-    .number()
-    .int()
-    .optional()
-    .describe("Duration per set in seconds (for timed exercises like planks). Omit for rep-based."),
-  spotter: z
-    .boolean()
-    .default(false)
-    .describe("Enable digital spotter (helps with last reps)"),
-  eccentric: z
-    .boolean()
-    .default(false)
-    .describe("Enable eccentric mode (slow negatives)"),
-  warmUp: z
-    .boolean()
-    .default(false)
-    .describe("Mark as warm-up exercise"),
-});
+/** Clock skew allowance when looking for a workout a timed-out create may have saved. */
+const RECONCILE_WINDOW_MS = 2 * 60 * 1000;
+const MAX_CUSTOM_WORKOUTS = 500;
+const NO_COACH = "00000000-0000-0000-0000-000000000000";
 
-const blockSchema = z.object({
-  exercises: z
-    .array(exerciseSchema)
-    .min(1)
-    .max(6)
-    .describe(
-      "Exercises in this block. Multiple exercises = superset (performed back-to-back). Most blocks have 1-2 exercises."
-    ),
-});
+const exerciseSchema = z
+  .object({
+    name: z
+      .string()
+      .trim()
+      .min(1)
+      .optional()
+      .describe('Exact movement name from search_movements, e.g. "Bench Press". Preferred over movementId.'),
+    movementId: tonalId("movementId from search_movements. Optional when name is given.").optional(),
+    sets: z.number().int().min(1).max(10).default(3),
+    reps: z
+      .number()
+      .int()
+      .min(1)
+      .max(50)
+      .optional()
+      .describe("Reps per set for rep-counted movements; per side for alternating ones. Default 10."),
+    duration: z
+      .number()
+      .int()
+      .min(5)
+      .max(600)
+      .optional()
+      .describe("Seconds per set for duration movements. Default 30. Ignored for rep-counted movements."),
+    warmUp: z.boolean().optional().describe("Lighter warm-up sets."),
+    spotter: z.boolean().optional().describe("Tonal's spotter mode, which eases resistance when you stall."),
+    eccentric: z.boolean().optional().describe("Extra resistance on the lowering phase."),
+    chains: z.boolean().optional().describe("Resistance that rises through the lift."),
+    burnout: z.boolean().optional().describe("Final set to failure."),
+    dropSet: z.boolean().optional().describe("Weight drops for follow-on reps."),
+  })
+  .refine((e) => e.name !== undefined || e.movementId !== undefined, {
+    message: "Give each exercise a name or a movementId",
+  });
 
-/**
- * Convert high-level blocks → flat Tonal set array.
- *
- * Block model:
- * - Each block has 1+ exercises (multiple = superset)
- * - Each exercise has N sets
- * - Sets rotate: round 1 does set 1 of each exercise, round 2 does set 2, etc.
- * - blockStart=true only on the very first set of a block
- * - setGroup identifies which exercise in the block (1-indexed)
- * - round identifies which round (1-indexed)
- * - repetition/repetitionTotal track per-exercise set count
- */
-function buildSetArray(
-  blocks: Array<{
-    exercises: Array<{
-      movementId: string;
-      sets: number;
-      reps?: number;
-      duration?: number;
-      spotter: boolean;
-      eccentric: boolean;
-      warmUp: boolean;
-    }>;
-  }>
-): WorkoutSetInput[] {
-  const sets: WorkoutSetInput[] = [];
+const blocksSchema = z
+  .array(
+    z.object({
+      exercises: z
+        .array(exerciseSchema)
+        .min(1)
+        .max(6)
+        .describe("One exercise for straight sets; two or more alternate round by round as a superset or circuit."),
+    }),
+  )
+  .min(1)
+  .max(15)
+  .describe("Blocks in the order they are performed.");
 
-  for (let blockIdx = 0; blockIdx < blocks.length; blockIdx++) {
-    const block = blocks[blockIdx];
-    const blockNumber = blockIdx + 1;
-    const maxRounds = Math.max(...block.exercises.map((e) => e.sets));
-    let isFirstInBlock = true;
-
-    for (let round = 1; round <= maxRounds; round++) {
-      for (
-        let exIdx = 0;
-        exIdx < block.exercises.length;
-        exIdx++
-      ) {
-        const ex = block.exercises[exIdx];
-        // Skip if this exercise has fewer sets than the current round
-        if (round > ex.sets) continue;
-
-        const set: WorkoutSetInput = {
-          blockStart: isFirstInBlock,
-          movementId: ex.movementId,
-          blockNumber,
-          setGroup: exIdx + 1,
-          round,
-          repetition: round,
-          repetitionTotal: ex.sets,
-          burnout: false,
-          spotter: ex.spotter,
-          eccentric: ex.eccentric,
-          chains: false,
-          flex: false,
-          warmUp: ex.warmUp,
-          dropSet: false,
-          weightPercentage: 100,
-          description: "",
-        };
-
-        if (ex.duration) {
-          set.prescribedDuration = ex.duration;
-          set.prescribedResistanceLevel = 5;
-        } else {
-          set.prescribedReps = ex.reps ?? 10;
-        }
-
-        sets.push(set);
-        isFirstInBlock = false;
-      }
-    }
+export function registerWorkoutTools(
+  server: McpServer,
+  { client, catalog }: ToolContext,
+  { readOnly }: { readOnly: boolean },
+): void {
+  async function listCustomWorkouts(): Promise<UserWorkout[]> {
+    return (await fetchPage<UserWorkout>(client, "/v6/user-workouts", 0, MAX_CUSTOM_WORKOUTS)).items;
   }
 
-  return sets;
-}
-
-export function registerWorkoutTools(server: McpServer) {
-  server.tool(
-    "create_custom_workout",
-    `Create a custom workout on Tonal. Specify exercises grouped into blocks.
-Each block contains 1+ exercises. Multiple exercises in a block = superset (done back-to-back).
-The server auto-computes all Tonal-specific fields (blockStart, rounds, setGroups, etc).
-
-Example: 3-block workout
-- Block 1: Bench Press 4x10 superset with Chest Fly 3x12
-- Block 2: Overhead Press 3x8 (solo)
-- Block 3: Tricep Pushdown 3x15 superset with Lateral Raise 3x12`,
+  server.registerTool(
+    "search_movements",
     {
-      title: z.string().describe("Workout title"),
-      blocks: z
-        .array(blockSchema)
-        .min(1)
-        .max(10)
-        .describe("Array of exercise blocks (each block = 1+ exercises)"),
+      title: "Search Tonal movements",
+      description:
+        "Search Tonal's exercise library by name, muscle group or accessory. Use it before building a workout to get exact names, and to see whether a movement is counted in reps or seconds.",
+      inputSchema: {
+        name: z.string().optional().describe('Exercise name or abbreviation, e.g. "Romanian Deadlift" or "RDL".'),
+        muscleGroup: z
+          .string()
+          .optional()
+          .describe("Chest, Shoulders, Back, Triceps, Biceps, Forearms, Abs, Obliques, Quads, Glutes, Hamstrings or Calves."),
+        accessory: z
+          .string()
+          .optional()
+          .describe('Handles, StraightBar (the smart bar), Rope, AnkleStraps, PilatesLoops, or "None" for no accessory.'),
+        includeDescriptions: z
+          .boolean()
+          .default(false)
+          .describe("Also match the how-to text. Use only when a name search finds nothing."),
+        limit: z.number().int().min(1).max(100).default(25),
+      },
+      annotations: READ_ONLY,
     },
-    async ({ title, blocks }) => {
-      const sets = buildSetArray(blocks);
-      const input: CreateWorkoutInput = {
-        title,
-        sets,
-        createdSource: "WorkoutBuilder",
-      };
-      const [workout, names] = await Promise.all([
-        tonal.post<UserWorkout>("/v6/user-workouts", input),
-        getMovementNames(),
-      ]);
-
-      // Summarize what was created
-      const blockSummaries = blocks.map((b, i) => ({
-        block: i + 1,
-        exercises: b.exercises.map((e) => ({
-          name: names.get(e.movementId) ?? e.movementId,
-          sets: e.sets,
-          reps: e.reps ?? null,
-          duration: e.duration ?? null,
-          spotter: e.spotter,
-          eccentric: e.eccentric,
-        })),
-        isSuperset: b.exercises.length > 1,
-      }));
-
-      return {
-        content: [
-          {
-            type: "text" as const,
-            text: JSON.stringify(
-              {
-                id: workout.id,
-                title: workout.title,
-                durationMinutes: Math.round(workout.duration / 60),
-                totalSets: sets.length,
-                blocks: blockSummaries,
-                bodyRegions: workout.bodyRegions,
-                message: `Workout "${workout.title}" created! ${Math.round(workout.duration / 60)} min, ${sets.length} total sets across ${blocks.length} blocks.`,
-              },
-              null,
-              2
-            ),
-          },
-        ],
-      };
-    }
+    handle(async ({ limit, ...filters }: { limit: number; name?: string; muscleGroup?: string; accessory?: string; includeDescriptions: boolean }) => {
+      const matches = searchMovements(await catalog.all(), filters);
+      return { total: matches.length, movements: matches.slice(0, limit).map(describeMovement) };
+    }),
   );
 
-  server.tool(
-    "estimate_workout",
-    `Estimate duration of a workout before creating it. Uses the same block format as create_custom_workout.`,
-    {
-      blocks: z
-        .array(blockSchema)
-        .min(1)
-        .max(10)
-        .describe("Array of exercise blocks to estimate"),
-    },
-    async ({ blocks }) => {
-      const sets = buildSetArray(blocks);
-      const estimate = await tonal.post<WorkoutEstimate>(
-        "/v6/user-workouts/estimate",
-        sets
-      );
-      return {
-        content: [
-          {
-            type: "text" as const,
-            text: JSON.stringify(
-              {
-                durationSeconds: estimate.duration,
-                durationMinutes: Math.round(estimate.duration / 60),
-                totalSets: sets.length,
-                blocks: blocks.length,
-              },
-              null,
-              2
-            ),
-          },
-        ],
-      };
-    }
-  );
-
-  server.tool(
+  server.registerTool(
     "list_custom_workouts",
-    "List user's custom/saved workouts",
-    {},
-    async () => {
-      const [workouts, names] = await Promise.all([
-        tonal.get<UserWorkout[]>("/v6/user-workouts"),
-        getMovementNames(),
-      ]);
-      const summaries = workouts.map((w) => ({
-        id: w.id,
-        title: w.title,
-        duration: w.duration,
-        durationMinutes: Math.round(w.duration / 60),
-        targetArea: w.targetArea,
-        bodyRegions: w.bodyRegions,
-        exercises: w.movementIds?.map((id) => names.get(id) ?? id) ?? [],
-        createdAt: w.createdAt,
-      }));
-      return {
-        content: [
-          {
-            type: "text" as const,
-            text: JSON.stringify(summaries, null, 2),
-          },
-        ],
-      };
-    }
+    {
+      title: "List custom workouts",
+      description: "Custom workouts saved to the athlete's Tonal account, newest first.",
+      annotations: READ_ONLY,
+    },
+    handle(async () => {
+      const workouts = await listCustomWorkouts();
+      return [...workouts]
+        .sort((a, b) => (b.createdAt ?? "").localeCompare(a.createdAt ?? ""))
+        .map((w) => ({
+          workoutId: w.id,
+          title: w.title,
+          createdAt: w.createdAt,
+          durationMinutes: minutes(w.duration),
+          targetArea: w.targetArea,
+          level: w.level || undefined,
+          movementCount: w.movementIds?.length,
+        }));
+    }),
   );
 
-  server.tool(
-    "delete_custom_workout",
-    "Delete a custom workout by ID",
+  server.registerTool(
+    "get_custom_workout",
     {
-      workoutId: z.string().uuid().describe("Custom workout UUID to delete"),
+      title: "Get custom workout",
+      description: "The blocks, exercises, sets and targets of one custom workout.",
+      inputSchema: { workoutId: tonalId("workoutId from list_custom_workouts or create_custom_workout.") },
+      annotations: READ_ONLY,
     },
-    async ({ workoutId }) => {
-      await tonal.delete(`/v6/user-workouts/${workoutId}`);
+    handle(async ({ workoutId }: { workoutId: string }) => {
+      const [workout, byId] = await Promise.all([
+        client.get<UserWorkout>(`/v6/user-workouts/${encodeURIComponent(workoutId)}`),
+        catalog.byId(),
+      ]);
       return {
-        content: [
-          {
-            type: "text" as const,
-            text: `Workout ${workoutId} deleted successfully.`,
-          },
-        ],
+        workoutId: workout.id,
+        title: workout.title,
+        durationMinutes: minutes(workout.duration),
+        blocks: describeStoredBlocks(workout.sets ?? [], byId),
       };
-    }
+    }),
   );
+
+  server.registerTool(
+    "estimate_workout",
+    {
+      title: "Estimate workout length",
+      description:
+        "Ask Tonal how long a workout would take, without saving it. Takes the same blocks as create_custom_workout.",
+      inputSchema: { blocks: blocksSchema },
+      annotations: READ_ONLY,
+    },
+    handle(async ({ blocks }: { blocks: BlockInput[] }) => {
+      const { resolved, sets } = await prepare(blocks);
+      const estimate = await client.post<WorkoutEstimate>("/v6/user-workouts/estimate", sets, { retry: true });
+      return {
+        durationMinutes: minutes(estimate.duration),
+        setCount: sets.length,
+        exercises: resolved.flatMap((b) => b.exercises.map((e) => e.name)),
+      };
+    }),
+  );
+
+  if (readOnly) return;
+
+  server.registerTool(
+    "create_custom_workout",
+    {
+      title: "Create custom workout on Tonal",
+      description:
+        "Save a custom workout to the athlete's Tonal account. It appears under Custom Workouts on the machine. Use search_movements first for exact names, and estimate_workout to check length. Each call creates a new workout; do not retry a successful call.",
+      inputSchema: {
+        title: z
+          .string()
+          .trim()
+          .min(1)
+          .max(60)
+          .describe('Short name shown on Tonal, e.g. "Upper Body Strength" or "Push: Chest & Triceps".'),
+        blocks: blocksSchema,
+      },
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
+    },
+    handle(async ({ title, blocks }: { title: string; blocks: BlockInput[] }) => {
+      const { resolved, sets } = await prepare(blocks);
+      const startedAt = Date.now();
+      let workoutId: string;
+      try {
+        const created = await client.post<{ id: string }>("/v6/user-workouts", {
+          title,
+          sets,
+          createdSource: "WorkoutBuilder",
+        });
+        workoutId = created.id;
+      } catch (error) {
+        if (!isTransient(error)) throw error;
+        const saved = await findRecentlySaved(title, startedAt);
+        if (!saved) {
+          throw new Error(
+            `Tonal did not confirm the workout was saved (${error instanceof Error ? error.message : String(error)}). Check list_custom_workouts before trying again.`,
+          );
+        }
+        workoutId = saved.id;
+      }
+
+      return {
+        ...(await verifySaved(workoutId, title, resolved, sets)),
+        next: "Find it under Custom Workouts on the Tonal. schedule_workout adds it to the calendar.",
+      };
+    }),
+  );
+
+  server.registerTool(
+    "update_custom_workout",
+    {
+      title: "Edit custom workout",
+      description:
+        "Replace the exercises (and optionally the title) of an existing custom workout. It keeps its workoutId, so calendar entries and share links still point to it. Give the full new list of blocks, not just the changes; get_custom_workout shows the current ones.",
+      inputSchema: {
+        workoutId: tonalId("workoutId from list_custom_workouts."),
+        title: z.string().trim().min(1).max(60).optional().describe("New title. Leave out to keep the current one."),
+        blocks: blocksSchema,
+      },
+      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: true },
+    },
+    handle(async ({ workoutId, title, blocks }: { workoutId: string; title?: string; blocks: BlockInput[] }) => {
+      const { resolved, sets } = await prepare(blocks);
+      // A deleted workout still answers GET by ID, so check the live list.
+      if (!(await listCustomWorkouts()).some((w) => w.id === workoutId)) {
+        throw new Error(`No custom workout ${workoutId} on this account. Check list_custom_workouts.`);
+      }
+      const current = await client.get<UserWorkout>(`/v6/user-workouts/${encodeURIComponent(workoutId)}`);
+      const newTitle = title ?? current.title;
+      await client.request(`/v6/user-workouts/${encodeURIComponent(workoutId)}`, {
+        method: "PUT",
+        retry: true,
+        body: {
+          title: newTitle,
+          description: current.description ?? "",
+          coachId: current.coachId ?? NO_COACH,
+          level: current.level ?? "",
+          assetId: current.assetId,
+          sets,
+          createdSource: "WorkoutBuilder",
+        },
+      });
+      return verifySaved(workoutId, newTitle, resolved, sets);
+    }),
+  );
+
+  server.registerTool(
+    "delete_custom_workout",
+    {
+      title: "Delete custom workout",
+      description: "Permanently delete a custom workout from the athlete's Tonal account. Completed workout history is not affected.",
+      inputSchema: { workoutId: tonalId("workoutId from list_custom_workouts.") },
+      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: true },
+    },
+    handle(async ({ workoutId }: { workoutId: string }) => {
+      await client.delete(`/v6/user-workouts/${encodeURIComponent(workoutId)}`);
+      return { deleted: true, workoutId };
+    }),
+  );
+
+  server.registerTool(
+    "share_custom_workout",
+    {
+      title: "Share custom workout",
+      description: "Get a link that opens a custom workout in the Tonal app, so it can be sent to another Tonal member.",
+      inputSchema: { workoutId: tonalId("workoutId from list_custom_workouts.") },
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+    },
+    handle(async ({ workoutId }: { workoutId: string }) => {
+      const result = await client.post<{ deepLinkUrl: string }>(
+        await client.userPath(`/user-workouts/${encodeURIComponent(workoutId)}/share`),
+      );
+      return { workoutId, url: result.deepLinkUrl };
+    }),
+  );
+
+  async function verifySaved(workoutId: string, title: string, resolved: ResolvedBlock[], sets: WorkoutSetInput[]) {
+    const stored = await client.get<UserWorkout>(`/v6/user-workouts/${encodeURIComponent(workoutId)}`).catch(() => null);
+    const divergence = stored?.sets ? computePushDivergence(sets, stored.sets) : null;
+    return {
+      workoutId,
+      title,
+      setCount: sets.length,
+      durationMinutes: minutes(stored?.duration),
+      exercises: resolved.flatMap((b) => b.exercises.map((e) => e.name)),
+      ...(divergence ? { warning: "Tonal stored a different set list than was sent.", divergence } : {}),
+    };
+  }
+
+  async function findRecentlySaved(title: string, startedAt: number): Promise<UserWorkout | undefined> {
+    const workouts = await listCustomWorkouts();
+    return workouts.find(
+      (w) => w.title === title && w.createdAt !== undefined && Date.parse(w.createdAt) >= startedAt - RECONCILE_WINDOW_MS,
+    );
+  }
+
+  // Shared by estimate and create, so a workout that estimates is a workout that saves.
+  async function prepare(blocks: BlockInput[]): Promise<{ resolved: ResolvedBlock[]; sets: WorkoutSetInput[] }> {
+    const movements = await catalog.all();
+    const result = resolveBlocks(blocks, movements);
+    if (!result.ok) throw new Error(result.error);
+    return { resolved: result.blocks, sets: buildWorkoutSets(result.blocks, await catalog.byId()) };
+  }
 }

@@ -1,93 +1,141 @@
-import { createServer } from "./server.js";
+#!/usr/bin/env node
+import { createInterface } from "node:readline";
+import { Writable } from "node:stream";
+import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import { createServer, VERSION } from "./server.js";
+import {
+  defaultSessionPath,
+  deleteSession,
+  readSession,
+  SessionTokenSource,
+  writeSession,
+  type TokenSource,
+} from "./session.js";
+import { passwordLogin, revokeRefreshToken, TonalAuthError } from "./tonal/auth.js";
+import { TonalClient } from "./tonal/client.js";
+import { WorkoutLibrary } from "./tonal/library.js";
+import { MovementCatalog } from "./tonal/movements.js";
 
-const mode = process.argv.includes("--stdio") ? "stdio" : "http";
+const HELP = `tonal-mcp ${VERSION}: unofficial MCP server for Tonal
 
-// Only load dotenv for HTTP mode — in stdio mode, Claude Desktop passes env vars directly
-// and dotenv's stdout banner would corrupt the JSON-RPC stream
-if (mode === "http") {
-  const { config } = await import("dotenv");
-  const { dirname, resolve } = await import("node:path");
-  const { fileURLToPath } = await import("node:url");
-  const __dirname = dirname(fileURLToPath(import.meta.url));
-  config({ path: resolve(__dirname, "..", ".env") });
+Usage:
+  tonal-mcp           Start the MCP server on stdio (what MCP clients run)
+  tonal-mcp login     Sign in to Tonal and save a session (tokens only, never your password)
+  tonal-mcp logout    Revoke and delete the saved session
+  tonal-mcp status    Show who is signed in
+
+Environment:
+  TONAL_EMAIL, TONAL_PASSWORD  Sign in without a saved session
+  TONAL_MCP_READ_ONLY=true     Hide tools that change your Tonal account
+  TONAL_MCP_SESSION_PATH       Session file location (default ${defaultSessionPath()})
+`;
+
+async function main(): Promise<void> {
+  const command = process.argv.slice(2).find((arg) => arg !== "--stdio");
+  switch (command) {
+    case undefined:
+      return serve();
+    case "login":
+      return login();
+    case "logout":
+      return logout();
+    case "status":
+      return status();
+    case "--version":
+    case "-v":
+      console.log(VERSION);
+      return;
+    case "--help":
+    case "-h":
+    case "help":
+      console.log(HELP);
+      return;
+    default:
+      console.error(`Unknown command "${command}".\n\n${HELP}`);
+      process.exitCode = 1;
+  }
 }
 
-if (mode === "stdio") {
-  // Stdio transport — used by Claude Desktop
-  const { StdioServerTransport } = await import(
-    "@modelcontextprotocol/sdk/server/stdio.js"
-  );
-  const server = createServer();
-  const transport = new StdioServerTransport();
-  await server.connect(transport);
-  console.error("[tonal-mcp] Running in stdio mode");
-} else {
-  // Streamable HTTP transport — used by Claude Code and direct clients
-  const { randomUUID } = await import("node:crypto");
-  const { default: express } = await import("express");
-  const { StreamableHTTPServerTransport } = await import(
-    "@modelcontextprotocol/sdk/server/streamableHttp.js"
-  );
-
-  const PORT = parseInt(process.env.PORT || "3888", 10);
-  const app = express();
-  app.use(express.json());
-
-  const sessions = new Map<
-    string,
-    {
-      transport: InstanceType<typeof StreamableHTTPServerTransport>;
-      server: ReturnType<typeof createServer>;
-    }
-  >();
-
-  app.all("/mcp", async (req, res) => {
-    const sessionId = req.headers["mcp-session-id"] as string | undefined;
-
-    if (req.method === "DELETE") {
-      if (sessionId && sessions.has(sessionId)) {
-        const session = sessions.get(sessionId)!;
-        await session.transport.close();
-        sessions.delete(sessionId);
-      }
-      res.status(200).end();
-      return;
-    }
-
-    if (sessionId && sessions.has(sessionId)) {
-      const session = sessions.get(sessionId)!;
-      await session.transport.handleRequest(req, res, req.body);
-      return;
-    }
-
-    if (req.method === "POST") {
-      const transport = new StreamableHTTPServerTransport({
-        sessionIdGenerator: () => randomUUID(),
-      });
-
-      const server = createServer();
-      await server.connect(transport);
-
-      const newSessionId = transport.sessionId;
-      if (newSessionId) {
-        sessions.set(newSessionId, { transport, server });
-        transport.onclose = () => {
-          if (newSessionId) sessions.delete(newSessionId);
-        };
-      }
-
-      await transport.handleRequest(req, res, req.body);
-      return;
-    }
-
-    res.status(400).json({ error: "Invalid or missing session ID" });
+async function serve(): Promise<void> {
+  const tokens = new SessionTokenSource({
+    sessionPath: defaultSessionPath(),
+    email: process.env.TONAL_EMAIL,
+    password: process.env.TONAL_PASSWORD,
   });
+  const client = new TonalClient(tokens);
+  const readOnly = /^(1|true|yes)$/i.test(process.env.TONAL_MCP_READ_ONLY ?? "");
+  const server = createServer(
+    { client, catalog: new MovementCatalog(client), library: new WorkoutLibrary(client), now: () => new Date() },
+    { readOnly },
+  );
+  await server.connect(new StdioServerTransport());
+  // stdout carries the protocol; diagnostics go to stderr.
+  console.error(`tonal-mcp ${VERSION} running on stdio${readOnly ? " (read-only)" : ""}`);
+}
 
-  app.get("/health", (_req, res) => {
-    res.json({ status: "ok", sessions: sessions.size });
+async function login(): Promise<void> {
+  const email = process.env.TONAL_EMAIL || (await ask("Tonal email: "));
+  const password = process.env.TONAL_PASSWORD || (await ask("Tonal password: ", { hidden: true }));
+  if (!email || !password) throw new TonalAuthError("Email and password are both required.");
+
+  const tokens = await passwordLogin(email, password);
+  if (!tokens.refreshToken) throw new Error("Tonal did not return a refresh token, so the session could not be saved.");
+  const fixed: TokenSource = {
+    getToken: async () => tokens.idToken,
+    refresh: async () => {
+      throw new TonalAuthError("Tonal rejected the new sign-in token.");
+    },
+    userId: () => undefined,
+    rememberUserId: async () => {},
+  };
+  const userId = await new TonalClient(fixed).userId();
+  const path = defaultSessionPath();
+  await writeSession(path, { version: 1, email, userId, ...tokens, refreshToken: tokens.refreshToken });
+  console.log(`Signed in to Tonal as ${email}.`);
+  console.log(`Session saved to ${path}. Your password was not stored.`);
+  console.log(`\nAdd the server to your MCP client with the command: npx -y tonal-mcp`);
+}
+
+async function logout(): Promise<void> {
+  const path = defaultSessionPath();
+  const session = await readSession(path).catch(() => null);
+  if (session) await revokeRefreshToken(session.refreshToken);
+  await deleteSession(path);
+  console.log(session ? `Signed out ${session.email}.` : "No saved Tonal session.");
+}
+
+async function status(): Promise<void> {
+  const path = defaultSessionPath();
+  const session = await readSession(path);
+  if (!session) {
+    console.log(`Not signed in. Run \`npx -y tonal-mcp login\`. (Looked for ${path})`);
+    return;
+  }
+  console.log(`Signed in as ${session.email}${session.userId ? ` (Tonal user ${session.userId})` : ""}.`);
+  console.log(`Session file: ${path}`);
+}
+
+/** Prompts on stderr; `hidden` stops the terminal echoing what is typed. */
+function ask(question: string, { hidden = false } = {}): Promise<string> {
+  let muted = false;
+  const output = new Writable({
+    write(chunk, encoding, callback) {
+      if (!muted) process.stderr.write(chunk, encoding);
+      callback();
+    },
   });
-
-  app.listen(PORT, "127.0.0.1", () => {
-    console.log(`Tonal MCP server running at http://127.0.0.1:${PORT}/mcp`);
+  const rl = createInterface({ input: process.stdin, output, terminal: process.stdin.isTTY ?? false });
+  return new Promise((resolve) => {
+    rl.question(question, (answer) => {
+      rl.close();
+      if (hidden) process.stderr.write("\n");
+      resolve(answer.trim());
+    });
+    muted = hidden;
   });
 }
+
+main().catch((error: unknown) => {
+  console.error(error instanceof Error ? error.message : error);
+  process.exitCode = 1;
+});

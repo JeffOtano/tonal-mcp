@@ -5,8 +5,10 @@ import { passwordLogin, refreshTokens, TonalAuthError, type TonalTokens } from "
 
 const REFRESH_MARGIN_MS = 5 * 60 * 1000;
 
-export const LOGIN_HINT =
-  "Run `npx -y tonal-mcp login` in a terminal, or set TONAL_EMAIL and TONAL_PASSWORD in this MCP server's environment.";
+/** How people run the server until it is on npm. */
+export const RUN_COMMAND = "npx -y github:JeffOtano/tonal-mcp";
+
+export const LOGIN_HINT = `Run \`${RUN_COMMAND} login\` in a terminal, or set TONAL_EMAIL and TONAL_PASSWORD in this MCP server's environment.`;
 
 /** Written by `tonal-mcp login`. Holds tokens only, never the password. */
 export interface StoredSession {

@@ -20,8 +20,10 @@ You need Node.js 20 or later.
 **1. Sign in once** in a terminal:
 
 ```bash
-npx -y tonal-mcp login
+npx -y github:JeffOtano/tonal-mcp login
 ```
+
+The first run downloads and builds the server from this repository, which takes a minute; after that it starts quickly.
 
 This exchanges your email and password for Tonal session tokens and saves only the tokens, in `~/.config/tonal-mcp/session.json`, readable only by you. Your password is not stored. The server refreshes the tokens on its own; run `login` again only if Tonal ends the session.
 
@@ -30,7 +32,7 @@ This exchanges your email and password for Tonal session tokens and saves only t
 Claude Code:
 
 ```bash
-claude mcp add tonal -- npx -y tonal-mcp
+claude mcp add tonal -- npx -y github:JeffOtano/tonal-mcp
 ```
 
 Claude Desktop, Cursor and most other clients take a JSON entry like this (for Claude Desktop, in `claude_desktop_config.json`):
@@ -40,7 +42,7 @@ Claude Desktop, Cursor and most other clients take a JSON entry like this (for C
   "mcpServers": {
     "tonal": {
       "command": "npx",
-      "args": ["-y", "tonal-mcp"]
+      "args": ["-y", "github:JeffOtano/tonal-mcp"]
     }
   }
 }
@@ -48,7 +50,7 @@ Claude Desktop, Cursor and most other clients take a JSON entry like this (for C
 
 To look but never touch, add `"env": { "TONAL_MCP_READ_ONLY": "true" }`. That hides every tool that changes your account.
 
-Check who is signed in with `npx -y tonal-mcp status`, and sign out (revoking the session) with `npx -y tonal-mcp logout`.
+Check who is signed in with `npx -y github:JeffOtano/tonal-mcp status`, and sign out (revoking the session) with `npx -y github:JeffOtano/tonal-mcp logout`.
 
 ## Tools
 

@@ -7,6 +7,7 @@ import {
   defaultSessionPath,
   deleteSession,
   readSession,
+  RUN_COMMAND,
   SessionTokenSource,
   writeSession,
   type TokenSource,
@@ -93,7 +94,7 @@ async function login(): Promise<void> {
   await writeSession(path, { version: 1, email, userId, ...tokens, refreshToken: tokens.refreshToken });
   console.log(`Signed in to Tonal as ${email}.`);
   console.log(`Session saved to ${path}. Your password was not stored.`);
-  console.log(`\nAdd the server to your MCP client with the command: npx -y tonal-mcp`);
+  console.log(`\nAdd the server to your MCP client with the command: ${RUN_COMMAND}`);
 }
 
 async function logout(): Promise<void> {
@@ -108,7 +109,7 @@ async function status(): Promise<void> {
   const path = defaultSessionPath();
   const session = await readSession(path);
   if (!session) {
-    console.log(`Not signed in. Run \`npx -y tonal-mcp login\`. (Looked for ${path})`);
+    console.log(`Not signed in. Run \`${RUN_COMMAND} login\`. (Looked for ${path})`);
     return;
   }
   console.log(`Signed in as ${session.email}${session.userId ? ` (Tonal user ${session.userId})` : ""}.`);
